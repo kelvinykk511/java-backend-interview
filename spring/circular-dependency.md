@@ -35,3 +35,36 @@ A、B 互相 `@Autowired` 構造器注入啟動失敗；改成欄位注入後能
 - **Spring Boot 2.6+ 預設禁止循環依賴**（`spring.main.allow-circular-references=false`），啟動直接報錯。
 
 **陷阱**：解法唔係開返 allow-circular-references，而係改設計——抽公共邏輯去第三個 Bean、用事件解耦、或者 `@Lazy` 注入代理（治標）。
+
+## 深入：能啟動 ≠ 注入到最終代理（2026-11-29 warm-up）
+
+**面試題**：單例互相注入，點解欄位／setter 有時能起來、兩邊構造器就失敗？Boot 2.6+ 開返 `allow-circular-references`，或者一邊加 `@Lazy`，係咪就安全？其中一個 Bean 有 `@Async`／`@Transactional`，仲會出咩問題？
+
+### 三級緩存只救「已 new、未填屬性」
+
+- 單例欄位／setter 環：A 構造完先放入三級 `ObjectFactory`，填屬性時要 B；B 再要 A 時可以拿到**早期引用**（必要時已經係 AOP 代理），所以有機會啟動成功。
+- **兩邊構造器互依**：對方連實例都未有，冇半成品可暴露 → 啟動失敗。呢個差異係面試對比重點，唔係「欄位注入比較好」。
+- **Prototype** 每次新建、唔會穩定性噉放進單例緩存，循環更容易直接失敗。
+
+### 開關同 `@Lazy` 唔係修復
+
+- Spring Boot 2.6+ 預設 `spring.main.allow-circular-references=false`：就算係欄位環亦會啟動失敗。開返 `true` 只係把設計問題藏起來，後加一個切面就可能先爆。
+- `@Lazy` 注入嘅係**代理**，創建期唔立刻建對方，環被推遲到第一次使用。啟動過到 ≠ 運行期安全，亦唔等於環已拆掉。
+- 構造器環嘅常見臨時修法係**其中一邊** `@Lazy`；兩邊都懶加仲可能喺首次互調時先爆，或者令啟動期發現唔到依賴錯誤。
+
+### 循環 + AOP：早期引用唔等於最終 Bean
+
+- 正常 AOP 代理喺初始化**最後**（`postProcessAfterInitialization`）先包。出現循環時，三級 factory 會**提早** `getEarlyBeanReference()` 生成代理，避免每個 Bean 一 new 就代理。
+- `@Async` 等由**另一個** `BeanPostProcessor` 較後先包代理。循環時提早暴露嘅可能係 raw／同最終代理唔一致 → `BeanCurrentlyInCreationException`（「has been injected into other beans **in its raw version**」）。加完 `@Async`／`@Transactional` 先啟動失敗，就係呢類。
+- `@PostConstruct`（或 `InitializingBean`）喺環入面好危險：A 嘅 init 調 B，B 再調 A 時，A 可能屬性未填完或 init 未完成 → NPE、半初始化、副作用做咗兩次。
+
+### 應該點修
+
+- 抽第三個 Bean、用領域事件／`ApplicationEvent` 解耦、或把共用邏輯拉走。唔好為咗啟動把構造器改成欄位注入就算。
+- 構造器注入嘅價值就係**啟動期暴露環**；能起來唔代表設計正確。
+
+### 追問／陷阱
+
+- 以為「能啟動就冇事」、或者「開返 circular-references 就當修咗」。
+- 環入面加 `@Async` 之後先出現 raw version，誤以為係 `@Async` 配錯線程池。
+- 喺 `@PostConstruct` 互調對方業務方法，把半成品當成已就緒。
