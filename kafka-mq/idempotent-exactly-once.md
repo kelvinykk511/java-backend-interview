@@ -43,3 +43,43 @@ Kafka 的「冪等 Producer」解決什麼？跟「Exactly-Once（EOS）」差�
 - 一個未提交嘅長事務會卡住 LSO → read_committed 嘅 consumer lag 睇落飆升但其實係等緊事務（`transaction.timeout.ms` 預設 60s）。
 - EOS 只喺 **Kafka 到 Kafka** 之內成立。寫 DB、調 HTTP、發郵件呢啲外部副作用唔會跟住 rollback → 外部仍然要冪等鍵 / outbox。
 - 有成本：每次 commit 要寫 marker，事務太細吞吐跌，通常按批（例如每 100ms 或每 N 條）一個事務。
+
+---
+
+## 深入：冪等 Producer 嘅保證邊界、必備配置、重啟換 PID（2026-12-04 warm-up）
+
+**面試題**：開咗 `enable.idempotence=true`，下單／入帳流水仲會唔會重複？同 Kafka 事務（EOS）、同寫 MySQL 各差喺邊？Producer 進程重啟之後呢？
+
+### 冪等 Producer 實際保證咩
+
+- Broker 用 **PID + producer epoch + 每個 partition 嘅 sequence** 去重：同一個 Producer 會話、同一個分區，網絡超時之後嘅**重試**唔會喺 log 再寫多一條。
+- 範圍好窄：只覆蓋「呢個 Producer 實例對呢個 partition 嘅重試」。下面呢啲**唔喺範圍內**：
+  - 業務調咗兩次 `send`（用戶雙擊、回調重放、上游至少一次投遞）
+  - 發去**另一個 partition**（換咗 key／改咗分區器）
+  - **進程重啟**之後用新 PID 再發（見下）
+- 冪等 ≠ 唔丟。仍然要 `acks=all`，再配合 `min.insync.replicas` 先擋瘦 ISR；詳見 [ISR / min.insync](isr-min-insync.md)。
+
+### 必備配置，唔好一邊開冪等一邊拆掉
+
+- `enable.idempotence=true` 會要求 `acks=all`、`retries` > 0。較新客戶端預設已開冪等。
+- 你再手動設 `acks=1`／`acks=0`「換低延遲」：啟動可能直接失敗，或者等於冇冪等。唔好以為配置寫咗 `idempotence=true` 就一定生效，要睇啟動日誌同實際 `acks`。
+- `max.in.flight.requests.per.connection`：舊版本要 ≤ 5 先保證分區內順序；而家有 PID／sequence 之後可以更高，但亂改 `acks` 仍然會令去重失效。
+
+### 重啟換 PID，同事務要分開講
+
+- 冇 `transactional.id` 時，進程掛咗再拉起就係**新 PID**。Broker 唔會同舊 PID 去重；先前 inflight、客戶端本地再 send 一次嘅批次，可以喺 log 出現重複。
+- 要跨重啟、跨多個 partition，或者「讀 A 寫 B + 提交消費 offset」原子，先用事務 Producer：穩定且**每個實例唯一**嘅 `transactional.id`、`initTransactions()`／`commitTransaction()`，下游 `isolation.level=read_committed`。細節見上一節。
+- 多個 Pod **共用同一個** `transactional.id` 會互相 **fencing**：後啟動嘅抬高 epoch，舊嘅一寫就 `ProducerFencedException`，最後可能只剩一個活實例，或者反覆互踢。
+
+### 對 DB 仍然不夠
+
+- Kafka 事務只包 Kafka 內嘅消息同 offset。同一個方法入面 `INSERT` 賬本，`commitTransaction()` 失敗**唔會**回滾 MySQL；反過來，DB 提交成功、Kafka abort，對賬會對唔齊。
+- 入帳／出金仍然要：**業務唯一鍵**、消費端冪等，或者 [Transactional Outbox](../distributed/transactional-outbox.md)。開冪等、開事務都代替唔到呢層。
+
+**面試一句話**：冪等 Producer 只防「同一會話、同一分區嘅重試重複」；重啟換 PID、兩次業務發送、寫 DB，都要另外設計。EOS 仍然只係 Kafka 到 Kafka。
+
+### 追問／陷阱
+
+- 「開咗冪等就 exactly-once？」→ 唔係，連「跨重啟唔重複」都未必有。
+- 「Kafka 事務失敗，我寫咗嘅 MySQL 會一齊回滾？」→ 唔會。
+- 「所有副本共用一個 `transactional.id` 方便運維？」→ 會互相 fencing，唔可以咁做。

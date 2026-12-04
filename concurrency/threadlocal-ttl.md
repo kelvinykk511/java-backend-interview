@@ -25,3 +25,40 @@
 ## 小練習
 
 Tomcat 工作執行緒設了 ThreadLocal，業務又丟到自建固定大小池：不 `remove` 會出現哪兩類症狀？
+
+---
+
+## 深入：線程池串請求、InheritableThreadLocal 無效、TTL 要包池（2026-12-04 warm-up）
+
+**面試題**：請求上下文（uid、traceId）放 `ThreadLocal`，丟去線程池同 `@Async` 之後會發生咩事？`InheritableThreadLocal` 同 TTL 邊個先啱用？
+
+### 池化之後有兩類症狀，唔好只講洩漏
+
+- Tomcat／業務池嘅線程會**複用**。Filter 設咗上下文，任務結束唔 `remove()`：
+  - **串請求**：下一單見到上一個用戶嘅 uid／token，通知發錯人。
+  - **內存洩漏**：`ThreadLocalMap` 入面 Entry 嘅 **key 係弱引用，value 係強引用**。池線程同線程本身一樣長命，value（例如 `UserContext`）一直達唔到回收。Heap dump 常見大量上下文掛喺 `worker-*` 線程上。
+- 面試標準動作：請求／任務邊界用 `try/finally { tl.remove(); }`。只喺 Filter 結尾清 Tomcat 線程係唔夠嘅——丟去 `@Async`／自建池嘅那條線程都要清。
+
+### InheritableThreadLocal 對池化無效
+
+- 普通 `ThreadLocal` **唔會**傳到另一條線程。
+- `InheritableThreadLocal` 只喺 **`new Thread` 嗰一下**從父線程拷貝。固定／緩存池嘅 worker 早就建好，之後提交嘅任務**唔會**再更新；更糟嘅係，worker 可能長期帶住「創建它嗰陣」第一個任務嘅上下文。
+- 所以用 ITL「修復 @Async／線程池傳 uid」係常見假修復：有時冇 traceId，有時串到別人嘅上下文。
+
+### TTL 要喺提交時捕獲，而且一定要包池
+
+- 阿里 `TransmittableThreadLocal`：喺任務**提交**到線程池時捕獲父線程上下文，執行前還原、執行後恢復。先至對池化有效。
+- 只改類型、唔包執行器，仍然斷鏈。要 `TtlExecutors.getTtlExecutorService(pool)`，或者 Spring `ThreadPoolTaskExecutor` 配 `TaskDecorator`（TTL 嘅 decorator／Java agent 都可以）。
+- `@Async` 用嘅就是呢個池：冇 decorator 就斷。`CompletableFuture.supplyAsync(supplier)` 唔指定 executor 時走 `ForkJoinPool.commonPool()`，更加唔會幫你拷貝 MDC／ThreadLocal。
+- MDC（Logback）同理，要「提交時拷貝」。業務數據能顯式傳參就唔好暗藏 ThreadLocal。
+
+### 同虛擬線程唔好混為一談
+
+- 虛擬線程通常唔池化複用，少咗「串請求」呢類經典坑，但**每條 VT 一份胖 ThreadLocal**（大 buffer、完整用戶對象）仍然會放大內存。能傳參就傳參。虛擬線程本身見 [virtual threads](virtual-threads.md)。
+
+**面試一句話**：ThreadLocal 只隔離「當前線程」；池化必須 `finally remove`。跨池唔好靠 InheritableThreadLocal，要用 TTL／TaskDecorator 喺 submit 時捕獲，或者顯式傳參。
+
+### 追問／陷阱
+
+- 「key 已經係弱引用，唔 `remove` 都唔會漏？」→ value 係強引用，池線程長存就收唔返。
+- 「換咗 `TransmittableThreadLocal` 就自動通？」→ 冇包池／冇 TaskDecorator，`@Async` 同 `commonPool` 照樣斷。
