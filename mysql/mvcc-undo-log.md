@@ -48,3 +48,23 @@ InnoDB 的 MVCC 是怎麼讓「讀」不太擋「寫」的？undo log 在裡面�
 - **快照讀 vs 當前讀**：`UPDATE/DELETE/SELECT ... FOR UPDATE` 係當前讀，讀最新已提交版本並加鎖，唔睇 ReadView。
 - RR 經典怪事：A 先 `SELECT` 見 10 行；B 插 1 行並提交；A `UPDATE ... WHERE 同條件` 返回 affected 11；A 再 `SELECT` 見 11 行。因為 UPDATE 係當前讀改咗 B 嗰行，嗰行 `trx_id` 變成 A 自己 → 規則 1 睇得到。所以 MVCC 只係防快照讀幻讀，要完全防就用 `FOR UPDATE`（next-key lock）。
 - undo 舊版本唔可以即刻刪：purge 線程要等**冇任何 ReadView 仲需要佢**先清 → 長事務會拖住 purge。
+
+---
+
+## 深入（2026-12-06）：Read View 起始時機、混用當前讀、長事務拖 purge
+
+**面試問題**：RR 嘅「快照」係咪 `BEGIN` 嗰刻影？同一個事務裡普通 SELECT 同 UPDATE 混用會見到咩？長事務點樣拖垮線上？
+
+**答法**
+
+- **快照唔係 BEGIN 影**：RR 預設係**第一條快照讀**（普通 `SELECT`）先建 Read View，之後沿用。`BEGIN` 之後若先做半小時預處理、先至第一次 SELECT，快照係 SELECT 嗰刻，唔係開事務嗰刻。要一開始就定快照，用 `START TRANSACTION WITH CONSISTENT SNAPSHOT`。
+- **點解讀唔擋寫**：快照讀沿 undo 版本鏈搵「對呢個 Read View 可見」嘅版本，通常**不加行鎖**，UPDATE 可以同時改最新版。呢個就係 MVCC 嘅好處。
+- **同事務混用當前讀**：`UPDATE` / `DELETE` / `SELECT ... FOR UPDATE` 係當前讀，讀**最新已提交**版本並加鎖，唔睇呢個 Read View。自己改過嘅行 `DB_TRX_ID` 變成自己，之後再快照讀按「自己改嘅可見」就會見到呢啲行——包括「別人已提交插入、被你 UPDATE 碰到」嘅行。所以 RR 唔等於整個事務畫面永遠凍結。
+- **長事務拖 purge**：舊版本要等**冇任何 Read View 再需要**先被 purge。一個忘記 commit 嘅會話、包住整個 HTTP 請求嘅大事務、或者從庫跑半日嘅報表，都會令 History list 變長、版本鏈變長，線上查同更新 P99 變差。監控 `History list length`、最舊活躍事務；對帳／報表唔好長時間開住 RR 事務打主庫。
+- **改 RC 唔等於 undo 唔會脹**：RC 每條語句可新開 Read View，讀這邊短啲，但未提交嘅長**寫**事務、未結束嘅大查詢仍然拖住 undo。根治係短事務，而唔係「改隔離級就當醫好」。
+
+**追問／陷阱**
+
+- 以為「開咗 RR 就同 BEGIN 時刻一致」會令對帳漏掉開事務之後、第一次 SELECT 之前入嚟嘅成交。
+- 把所有讀都改 `FOR UPDATE`「更安全」→ 大量行鎖／gap 鎖，高峰好易死鎖，亦失去 MVCC 讀唔擋寫嘅好處。當前讀先至喺要鎖定最新版時用。
+- 唔好把 **redo**（崩潰後重放、保耐久）同 **undo**（回滾 + 舊版本）講反。
