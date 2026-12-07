@@ -40,3 +40,26 @@ Spring 容器裡一個 Bean 從創建到銷毀，大致經過哪些關鍵階段�
 - **BFPP 用 `@Bean` 聲明要 `static`**：否則要先實例化成個 `@Configuration` 類，令該類入面嘅 `@Value`/`@Autowired` 喺 BFPP 階段處理唔到（Spring 會 log 警告）。
 - **BPP 自己都係 Bean，會好早被創建**；佢依賴嘅 Bean 會被提前創建，可能錯過其他 BPP 處理。
 - `SmartInitializingSingleton.afterSingletonsInstantiated()`：所有單例創建完先回調，比 `@PostConstruct` 晚、比 `ApplicationReadyEvent` 早。
+
+
+---
+
+## 深入（2026-12-07）：初始化時機、`this` 逃逸、銷毀範圍
+
+### 面試問題
+
+`@PostConstruct`、`InitializingBean.afterPropertiesSet`、自訂 `init-method` 同 AOP 代理邊個先邊個後？如果喺初始化裡把 `this` 註冊到靜態表，或者喺建構子就去 Redis 拉數，會有咩問題？`@PreDestroy` 係咪所有 Bean 都會被叫到？
+
+### 答法
+
+- **三個初始化回調都喺包代理之前**：屬性注入同 Aware 做完 → `postProcessBeforeInitialization` → **`@PostConstruct` → `afterPropertiesSet` → `init-method`** → `postProcessAfterInitialization`（`@Transactional`／`@Async` 等 AOP 代理通常呢步先包）。佢哋跑喺**原始對象**上，呢時仲未係你最終用嘅代理。
+- **唔好喺建構子做業務**：用 field／setter 注入時，構造當下依賴仲係 `null`。就算改構造器注入，別的 Bean 都可能未初始化完。建構子打 Redis／DB，或 `applicationContext.getBean(...)`，好易 NPE、讀到半成品，或者觸發循環依賴嘅 early reference。
+- **`this` 逃逸**：喺 `@PostConstruct`／`afterPropertiesSet` 裡 `FeeRegistry.register(this)`，登記嘅係原始 Bean。之後從靜態表取出嚟調帶 `@Transactional`／`@Async` 嘅方法，等同自調用，注解失效。把 `this` 在初始化期間交給其他已存在組件，一樣會洩漏未代理（或只係 early reference）嘅實例。
+- **預熱要等就緒同代理**：`@PostConstruct` 調 `this.reload()`（就算方法標咗 `@Transactional`）唔經代理，事務不開。預熱放到 `ApplicationRunner`／`@EventListener(ApplicationReadyEvent.class)`，並經**另一個 Bean** 或 `TransactionTemplate` 呼叫。
+- **銷毀唔係人人有份**：`@PreDestroy`／`DisposableBean.destroy`／`destroy-method` 只保證**容器管理嘅 singleton** 喺 context 關閉時被叫，而且進程要真係收到 SIGTERM、優雅停機時間要夠。**prototype** 一創建完，容器就唔再管生命週期，`@PreDestroy` 預設唔會跑，連線／線程要調用方自己關。SIGKILL 會跳過全部銷毀回調。
+
+### 常見追問／陷阱
+
+- 日誌有 `is not eligible for getting processed by all BeanPostProcessors`：通常係 BFPP／BPP 過早依賴業務 Bean，該 Bean 被提前創建，錯過部分 BPP（包括事務代理）。BFPP 嘅 `@Bean` 方法要 `static`。
+- 以為 `@PostConstruct`／`afterPropertiesSet` 已經係「完整成品」——代理仲未包。
+- 唔好把「Bean 已創建」當成「應用已 Ready」：預熱、探針、放流量仍然要對齊啟動流程。
