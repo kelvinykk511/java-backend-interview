@@ -20,3 +20,31 @@
 - **`join()` 喺 FJP 入面阻塞**：FJP 會用 compensation 補線程或者幫手執行其他任務；但如果你喺 worker 入面阻塞喺**外部** I/O，佢唔知 → 冇補償，池就餓死。需要可以用 `ManagedBlocker`。
 - `-Djava.util.concurrent.ForkJoinPool.common.parallelism=N` 可以改 commonPool 大小，但係全局影響，治標唔治本。
 - 虛擬線程嘅預設調度器都係一個（獨立嘅）ForkJoinPool，FIFO 模式。
+
+
+---
+
+## 深入（2026-12-11）：補償線程、外部阻塞、ManagedBlocker、自建池
+
+### 面試問題
+
+日終結算用自建 `ForkJoinPool(8)`，`RecursiveTask` 拆 5 萬個帳戶，每個葉子任務查一次 MySQL（約 20ms）再 `join()`。高峰時 8 個 worker 全部停喺 JDBC，隊列仍有任務，線程數一直係 8。有人建議 parallelism 加到 64，有人改成 `pool.submit(() -> accounts.parallelStream()...)`。點解線程唔自動增加？點改？
+
+### 答法
+
+- **補償嘅範圍**：worker 等**同一個池**嘅 `ForkJoinTask`（`join()`／`get()`）時，FJP 知道佢喺等，可以用補償線程或幫手做其他任務，避免池餓死。
+- **外部阻塞冇補償**：JDBC、HTTP、`BlockingQueue.take()`、等鎖、等**另一個**池完成嘅 future，FJP 唔知道係阻塞 → worker 數量唔會增加 → 全部卡住後，隊列任務冇人做。
+- **加大 parallelism**：多啲線程一齊等 DB，瓶頸轉去連接池，可能拖慢共用 DB 嘅其他服務。
+- **`submit` 入面用 `parallelStream`**：喺該 FJP worker 內執行時通常喺嗰個池 fork，但屬實現細節，唔係規範保證；有 I/O 仍然會阻塞。
+- **改法**：
+  - 查庫改批量 `IN`，內存計算。
+  - I/O 用有界業務線程池 + `CompletableFuture` 或虛擬線程，並限制同時打 DB 嘅並發。
+  - 必須喺 FJP 內等外部阻塞時，用 `ForkJoinPool.managedBlock(ManagedBlocker)`：`isReleasable()` 先檢查條件是否已滿足，`block()` 先真正阻塞，池先有機會補償。
+  - 自建池用完 `shutdown()`。
+
+### 常見追問／陷阱
+
+- `common.parallelism` 係全局設定，影響 commonPool 上所有 `parallelStream` 同冇指定 executor 嘅 `supplyAsync`。
+- 虛擬線程調度器係另一個 FJP（FIFO），阻塞 I/O 時虛擬線程會 unmount，唔會佔住 carrier；但 JDK 21 喺 `synchronized` 入面阻塞 I/O 會 pinning。
+- `poll(timeout)` 有超時都仍然係外部阻塞；超時只限制最長等多耐，期間 worker 照樣唔做其他任務。
+

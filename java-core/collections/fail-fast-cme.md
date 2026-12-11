@@ -31,3 +31,28 @@
 ## 小練習
 
 訂單撮合後要從 `List<Order>` 裡移除已成交訂單，同事用增強 for + `remove`，測試數據剛好只刪倒數第二個所以沒報錯，上線後偶爾 CME。解釋為什麼測試沒發現，並給出兩種改法。
+
+
+---
+
+## 深入（2026-12-11）：HashMap 結構修改、subList 視圖、弱一致
+
+### 面試問題
+
+單線程對帳用 `for (entry : balances.entrySet())`，遇到某幣種就 `balances.put(key + ":fee", fee)`，偶爾拋 CME。`trades.subList(0, 100)` 之後 `trades.remove(0)`，再遍歷 subList 亦拋 CME。同事話單線程唔會 CME，建議換 `ConcurrentHashMap`。點解？
+
+### 答法
+
+- **CME 同並發無關**：迭代器記 `expectedModCount`，`next()` 對比 `modCount`；迭代期間繞過迭代器做結構修改就拋。
+- **HashMap**：`put` **新 key**、`remove` 係結構修改；`put` **已存在** key 只改值，唔改 `modCount`。所以有時拋、有時唔拋。
+- **subList 係視圖**：原 List 結構修改後，subList 嘅迭代器都會見到 modCount 唔一致。
+- **改法**：循環中先收集要新增／刪除嘅項，循環後再 `putAll`／`removeAll`；刪除用 `Iterator.remove()` 或 `removeIf`；只改值用 `entry.setValue`。
+- **ConcurrentHashMap**：迭代器弱一致，唔拋 CME，但可能見或唔見迭代期間嘅修改；唔會令「邊迭代邊合併」嘅邏輯變正確。
+- **synchronizedMap**：只鎖單個方法，迭代唔係原子，仍要手動 `synchronized (map) { ... }` 包住成個迭代。
+
+### 常見追問／陷阱
+
+- fail-fast 盡力而為，多線程下可能唔拋而讀到錯數據。
+- `computeIfAbsent` 內再修改同一個 HashMap，JDK 9+ 拋 `IllegalStateException`。
+- `map.values()`、`keySet()` 迭代期間 `remove(key)` 一樣係結構修改。
+
