@@ -46,3 +46,28 @@ interrupt 係協作式：設標誌 + 阻塞方法拋異常；catch 到要恢復�
 - 傳統 `Socket.getInputStream().read()` 唔係可中斷 I/O，`interrupt()` 只設標誌，線程照卡。
 - 解法：`setSoTimeout` + loop 檢查中斷標誌；停機時另一線程 `socket.close()`（read 拋 `SocketException`）；或改用 NIO `SocketChannel`（`ClosedByInterruptException`）。
 - JDK 21 虛擬線程例外：阻塞喺 Socket I/O 時被 interrupt 會關 socket 拋 `SocketException`。
+
+---
+
+## 深入（2026-12-13）：停機時中斷、線程池 worker、鎖與阻塞 I/O
+
+### 面試問題
+
+服務停機時線程池 `shutdownNow()`，但有啲任務停唔到，優雅停機等到超時。點解？中斷喺 `synchronized`、阻塞 I/O、線程池入面分別有咩限制？
+
+### 答法
+
+- **中斷係協作式**：`shutdownNow()` 只係對 worker 調 `interrupt()`，任務要自己響應。
+- **食咗 InterruptedException**：catch 之後只 log，標誌已被清除。之後 `take()`／`sleep()` 唔會再因之前嘅中斷而拋，循環條件 `!isInterrupted()` 一直成立 → 停唔到。處理：往外拋，或者 `Thread.currentThread().interrupt()` 恢復標誌再退出。
+- **普通計算**：唔會自動停，長循環要定期檢查 `isInterrupted()`。
+- **`synchronized` 等鎖唔響應中斷**：線程會一直等。需要可中斷、可超時就用 `ReentrantLock.lockInterruptibly()`／`tryLock(timeout)`。已經持有鎖之後被中斷，唔會自動放鎖。
+- **阻塞 Socket read**：傳統 BIO `read()` 唔響應中斷；用 `setSoTimeout`、由另一線程 close socket，或 NIO。
+- **線程池重用 worker**：任務結束時如果中斷標誌仲喺度，下一條任務可能一開始就見到已中斷。任務退出前要決定：恢復標誌（讓池知道）或者清掉並唔再重用該語義；池本身喺任務之後會處理 worker 狀態，但業務代碼唔好依賴殘留標誌。
+- **`Future.cancel(true)`**：同樣只係 interrupt 正在跑嘅任務；`cancel(false)` 唔會中斷已開始嘅任務。
+- **停機時間預算**：等待上限到咗仍然唔配合嘅任務會被強制結束，寫入要靠冪等或狀態機。
+
+### 常見追問／陷阱
+
+- `Thread.interrupted()` 會清除標誌；`isInterrupted()` 唔會。
+- `interrupt()` 唔會釋放 `synchronized` 鎖，亦唔會令等鎖嘅線程醒來。
+- catch 咗 InterruptedException 又繼續循環，係停機卡住嘅常見原因。
