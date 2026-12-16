@@ -43,3 +43,16 @@ class LRUCache<K, V> {
 - 忘記喺 map 刪被淘汰嘅 key → 內存洩漏，係最常見 bug。
 
 相關：[HashMap 擴容/樹化](hashmap-resize-treeify.md)、[fail-fast/CME](collections/fail-fast-cme.md)
+
+
+## 2026-12-16 延伸：LRU 掃描污染、LFU、緩存擊穿
+
+**場景**：用戶資料本地緩存用 LRU。每日對賬 job 全表掃一次用戶，之後線上命中率大跌。
+
+- **掃描污染**：LRU 只睇「最近用過」，一次性掃過嘅冷數據會排到最前，將真正熱門嘅資料擠走。
+- **LFU**：按訪問次數淘汰，冷數據次數低，唔易擠走熱數據。缺點係舊嘅熱數據次數累積後長期唔走（要衰減）。
+- **折中**：Caffeine 用 W-TinyLFU：新數據先進小嘅 window LRU，被淘汰時同主區候選比較頻率，頻率低就唔准入主區，所以一次性掃描入唔到主區。
+- **生產**：用 Caffeine 設 `maximumSize` 或 `maximumWeight` 加 `expireAfterWrite`；唔好自己寫無上限 map。
+- **過期同淘汰唔同**：過期係時間到失效；淘汰係容量滿先踢。兩者都要設。
+- **同一個 key 同時 miss**：多條線程同時回源 DB（擊穿）。用 `Caffeine.get(key, loader)` 或 `AsyncLoadingCache`，同一個 key 只會有一條線程加載。
+- **LinkedHashMap 做 LRU**：非線程安全；`Collections.synchronizedMap` 可以，但每次 get 都搬節點，所有讀都搶同一把鎖。
