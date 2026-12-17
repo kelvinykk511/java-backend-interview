@@ -51,3 +51,20 @@
 - [覆蓋索引](covering-index.md)
 - [慢查詢排查](slow-query-troubleshooting.md)
 - [Gap / Next-Key Lock](gap-lock-next-key.md)
+
+
+## 2026-12-17 延伸：ORDER BY + LIMIT 揀錯索引、filesort
+
+**場景**：後台「某用戶最近 20 張訂單」：`SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 20`，表有 `idx_user(user_id)` 同 `idx_created(created_at)`。平時好快，但查一個大客戶（幾十萬張單）就變慢；查細客戶反而 `EXPLAIN` 顯示用 `idx_created`。
+
+- **兩條路**：
+  1. 用 `idx_user` 搵晒該用戶所有訂單，再按 `created_at` 排序（`Using filesort`），攞頭 20。
+  2. 用 `idx_created` 由最新往舊掃，逐行檢查 `user_id`，夠 20 張就停。
+- **點解會揀錯**：優化器按**估算成本**揀。細客戶訂單少，第 1 條路成本低；大客戶訂單多、排序貴，但優化器如果估錯行數，或者以為沿 `created_at` 很快湊夠 20 行，就揀第 2 條。對大客戶，佢嘅單集中喺某段時間，沿全表時間倒序要掃好多行先遇到 20 張 → 變慢。
+- **正確索引**：`(user_id, created_at)`。先按 `user_id` 定位，索引入面已經按 `created_at` 排好，倒序讀 20 行就停，**唔使 filesort**，`Extra` 冇 `Using filesort`。
+- **`LIMIT` 會影響揀索引**：有 `ORDER BY … LIMIT` 時，優化器可能偏好「順序掃、早停」嘅索引；`LIMIT` 越大，早停優勢越細。
+- **filesort 唔一定用磁碟**：多數喺 `sort_buffer_size` 內完成；超出先落臨時文件。`SELECT *` 令排序帶晒所有列，容易超出；可以先用覆蓋索引攞 id 再回表（延遲關聯思路）。
+- **排查**：`EXPLAIN` 睇 `key`、`rows`、`Extra`；MySQL 8.0.18+ 用 `EXPLAIN ANALYZE` 睇實際行數同耗時；統計過舊就 `ANALYZE TABLE`。`FORCE INDEX (idx_user_created)` 只作臨時驗證或止血。
+- **排序方向**：MySQL 8.0 支援降序索引；`(user_id, created_at DESC)` 對純倒序有幫助，混合 ASC/DESC 嘅多列排序先特別需要。
+
+**追問／陷阱**：「`Extra` 冇 `Using filesort` 就代表用咗索引排序？」→ 多數係，但仲要睇 `key` 係咪預期嗰個索引；反之有 `Using filesort` 唔一定慢，數據少時排序好平。

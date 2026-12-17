@@ -68,3 +68,18 @@
 
 - [ThreadPoolExecutor](thread-pool-executor.md)
 - [虛擬線程](virtual-threads.md)
+
+
+## 2026-12-17 延伸：超時、取消同聚合接口嘅降級
+
+**場景**：資產總覽接口並行查餘額、持倉、行情三個下游，用 `allOf(...).join()` 聚合。行情服務變慢之後，接口 P99 由 200ms 升到幾秒，Tomcat 線程用晒。
+
+- **`Future.get(timeout)` vs `orTimeout`**：`get(3, SECONDS)` 只係**等嘅人**唔再等；底層任務照跑，繼續佔線程同下游連接。`orTimeout(3, SECONDS)`（Java 9+）係令個 CF **以 `TimeoutException` 異常完成**，但同樣**唔會中斷**底層任務。
+- **`cancel(true)` 對 CF 冇用**：`CompletableFuture.cancel(mayInterruptIfRunning)` 只係將 CF 標記為以 `CancellationException` 完成，**唔會中斷**執行任務嘅線程（參數被忽略）。真正要停下游，要靠 HTTP client 自己嘅 read/response timeout。
+- **`completeOnTimeout(default, …)` 係「假成功」**：超時用默認值正常完成，適合行情呢類可降級嘅讀；唔適合餘額、持倉，用戶會見到 0 或者舊值當成真。
+- **`allOf` 一榮俱榮**：任何一個失敗，`allOf` 就以異常完成，成個接口 500。要部分降級，就喺**每個** CF 上面各自處理：`query().orTimeout(...).exceptionally(ex -> fallback)`，之後先 `allOf`。
+- **異常會被包一層**：鏈入面嘅異常到 `join()` 時係 `CompletionException`，`get()` 係 `ExecutionException`，真正原因喺 `getCause()`。統一異常處理要拆開 cause，否則錯誤碼會錯。
+- **請求線程 `join()`**：聚合係喺 Tomcat 線程等，下游慢就佔住請求線程 → 線程池耗盡。要喺等待處加總超時（例如 `allOf(...).orTimeout(800, MILLISECONDS)`），並將 I/O 放業務池 `*Async(..., bizPool)`。
+- **超時後冇取消嘅後果**：下游仲喺度做，重試再加一倍 → 下游更慢。配合下游超時、限流同冪等。
+
+**追問／陷阱**：「加咗 `orTimeout` 就等於保護咗下游？」→ 冇。佢只係令結果早啲返回，底層調用仲喺度等；保護下游要靠 client 超時、連接池上限同熔斷。
