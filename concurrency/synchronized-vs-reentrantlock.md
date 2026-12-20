@@ -47,3 +47,35 @@
 - 「鎖升級之後兩邊完全等價」→ **性能近，API 能力唔等價**。
 - 把整段遠程調用包進任何一種鎖都係災難：持鎖時間變長，競爭同超時會一齊爆。先縮短臨界區，再談用邊把鎖。
 - 公平 `ReentrantLock` 唔應當預設——減少插隊但調度更貴，吞吐通常更差。
+
+---
+
+## 深入（2026-12-20）：雙帳戶防死鎖、多 Condition 精準喚醒與 tryLock 坑
+
+### 面試問題
+
+資金劃轉（從帳戶 A 扣款到帳戶 B）要同時鎖兩個帳戶，點避免死鎖？用 `ReentrantLock.tryLock(timeout)` 同「按 ID 排序加鎖」點揀？另外，實作有界隊列時，`ReentrantLock` 配兩個 `Condition` 比 `synchronized + wait/notifyAll` 好喺邊？
+
+### 答法
+
+**1. 雙帳戶鎖防死鎖：固定順序 vs `tryLock` 退避**
+
+- **固定順序加鎖**（例如按 `accountId` 升序，永遠先鎖細 ID 再鎖大 ID）：
+  - 破壞死鎖「循環等待」條件；最簡單、無活鎖、吞吐穩，`synchronized` 或 `ReentrantLock` 都適用。
+  - 限制：加鎖前必須預先知道所有要鎖嘅資源（雙帳戶轉帳正正滿足）。
+- **`ReentrantLock.tryLock(timeout)` + 隨機退避**：
+  - 適合「動態發現下一個要鎖資源」或者唔允許無限等待（要快速失敗／降級）嘅場景。
+  - 搶第二把鎖失敗時必須先釋放第一把鎖，加隨機 jitter 後再試；冇隨機退避容易變成**活鎖（livelock）**。
+
+**2. 兩個 `Condition` vs `synchronized + wait/notifyAll`**
+
+- `synchronized` 只有**單一 WaitSet**：有界隊列用 `notify()` 可能喚醒同類線程（例如生產者喚醒另一個生產者），最壞情況所有人睡死；用 `notifyAll()` 雖然安全，但會一次喚醒晒生產者同消費者，引發無效競爭（驚群）。
+- `ReentrantLock` 可建兩個獨立 `Condition`（如 `notFull`、`notEmpty`）：生產者寫入後只 `notEmpty.signal()` 精準喚醒消費者，減少上下文切換同鎖競爭（`ArrayBlockingQueue` 就係呢個設計）。
+- **共同鐵律**：無論 `wait()` 定 `condition.await()`，都要用 **`while` 循環**包住條件檢查（唔好用 `if`），防**虛假喚醒（spurious wakeup）**同「被喚醒後重搶鎖期間條件又被改走」。
+
+### 追問／陷阱
+
+- **`try` 塊裡面先 `lock()`、`finally` 無條件 `unlock()`**：
+  - 若 `tryLock()` 返回 `false`、`lockInterruptibly()` 被中斷，或加鎖前已拋異常，當前線程根本冇持鎖，`finally` 直接 `unlock()` 會拋 `IllegalMonitorStateException`，仲會覆蓋原本異常。
+  - 正確寫法：`lock.lock()` 放喺 `try` **外面**；`tryLock()` 要用 `if (lock.tryLock(...)) { try { ... } finally { lock.unlock(); } }`。
+- **同帳戶轉帳（`fromId == toId`）**：先判等直接返回，避免無意義重入或業務記帳翻倍。

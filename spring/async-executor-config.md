@@ -78,3 +78,35 @@
 - [線程池拒絕策略](../concurrency/thread-pool-rejection.md)
 - [優雅停機](graceful-shutdown.md)
 - [Transactional Outbox](../distributed/transactional-outbox.md)
+
+---
+
+## 深入（2026-12-20）：多 Executor 退化陷阱、TaskDecorator 清理與 CallerRunsPolicy 反殺
+
+### 面試問題
+
+明明用緊 Spring Boot（配咗 `spring.task.execution.*`），但新加一個自訂 `@Bean("auditExecutor")` 之後，冇指名嘅 `@Async` 竟然喺高峰瘋狂開新線程、OOM？另外，配咗 `TaskDecorator` 傳 MDC 同 `CallerRunsPolicy` 仲有邊兩個常見線上坑？
+
+### 答法
+
+**1. 點解加咗一個 `Executor` Bean 會退化回 `SimpleAsyncTaskExecutor`**
+
+- Spring Boot 嘅 `TaskExecutionAutoConfiguration` 預設會建一個受管嘅 `applicationTaskExecutor`，但條件係 `@ConditionalOnMissingBean(Executor.class)`。
+- 一旦專案新增**任何一個**自訂 `Executor` Bean（例如 `auditExecutor`），自動配置就**唔再生效**。
+- 當 Spring 執行冇指名嘅 `@Async` 時，如果冇實作 `AsyncConfigurer`、容器裡又冇名為 `taskExecutor` 嘅 Bean（且多個 `Executor` 令類型匹配唔唯一），就會靜靜雞 fallback 去 **`SimpleAsyncTaskExecutor`**（一任務一新平台線程、無上限），流量一來直接 OOM 或打爆線程數。
+- **解法**：有自訂 `Executor` 時，實作 `AsyncConfigurer` 明確指定 `getAsyncExecutor()`（或保留一個主池命名為 `taskExecutor`／標 `@Primary`），並規定所有 `@Async("xxx")` 顯式指名池名。
+
+**2. `TaskDecorator` 冇清理導致上下文串線**
+
+- 透過 `TaskDecorator` 喺父線程取 `MDC.getCopyOfContextMap()`，再喺子線程 `MDC.setContextMap(map)` 傳遞 `traceId`／用戶上下文。
+- **必踩坑**：如果執行完冇喺 `finally` 裡 `MDC.clear()`（或還原舊 map），線程回池復用後，下一個冇帶上下文嘅任務會印出上一個用戶嘅 `traceId`，甚至串用到別人嘅 `SecurityContext`。
+
+**3. `CallerRunsPolicy` 反殺入口線程**
+
+- 隊列滿時 `CallerRunsPolicy` 會把任務交返俾**呼叫端線程（通常係 Tomcat worker）**同步執行。
+- 如果異步任務係慢下游／高延遲 IO，反而會把成個 HTTP 入口線程池拖死，連帶影響健康檢查同核心下單接口。
+- **取捨**：只有「可接受自然背壓、單次執行夠快」嘅內部任務先適合 `CallerRunsPolicy`；對外核心接口要隔離故障時，寧可用有界隊列 + `AbortPolicy` 捕獲告警／落 DB Outbox 補償。
+
+### 追問／陷阱
+
+- **Spring Boot 3.2+ 開 `spring.threads.virtual.enabled=true`**：預設 `applicationTaskExecutor` 會換成基於虛擬線程嘅 `SimpleAsyncTaskExecutor`，雖然唔會因平台線程棧 OOM，但並發無上限一樣會打爆下游 DB 連接池／RPC，仍需用 `Semaphore` 或 `concurrencyLimit` 限流。
