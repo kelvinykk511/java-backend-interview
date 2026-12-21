@@ -58,3 +58,30 @@
 ### 追問／陷阱
 
 「三副本 + `acks=all` 絕對不丟？」→ 要看當時 ISR 人數、`min.insync.replicas`、同是否允許 unclean。另一個：冪等 producer 只防重試導致嘅重複序號，**救唔到** unclean 選主造成嘅數據倒退。監控要睇 ISR 大小、under-replicated partitions，唔好只睇 producer 成功率。
+
+---
+
+## 深入（2026-12-21）：ISR 判定、HW／LEO 與 Leader Epoch 防分叉
+
+### 面試可以點追
+
+Kafka 點樣判定 Follower 應該被踢出 ISR？高水位（HW）同 LEO 點配合保證消費者唔會讀到未提交數據？點解舊版只靠 HW 做 Leader 切換仍會出現「已 ack 丟數」或「副本分叉」，**Leader Epoch** 係點解決？
+
+### 答法
+
+- **ISR 進出判定**：核心睇 `replica.lag.time.max.ms`（預設 30s）。唔係「有發 Fetch 就唔踢」，而係 Follower 超過呢段時間**冇追平過 Leader LEO** 就會被踢出 ISR；追平 LEO 後再加返入 ISR。
+- **LEO vs HW**：
+  - **LEO（Log End Offset）**：該副本下一條要寫入嘅 offset。
+  - **HW（High Watermark）**：**當前 ISR 內所有副本 LEO 嘅最小值**。Consumer 最多只讀到 HW 之前，確保下游睇到嘅消息已經複製到當前 ISR 全員。
+- **只靠 HW 嘅漏洞（兩輪 Fetch 滯後）**：
+  - Follower 拉消息更新本地 LEO 係第一輪 Fetch，拿到 Leader 推進後嘅新 HW 要等**下一輪 Fetch**。
+  - 舊版重啟／切主時若盲目按本地滯後嘅 HW 截斷日誌，會出現兩種事故：① Follower 剛升主或重啟把**已 ack 消息截走**；② 舊 Leader 恢復後截斷再拉新數據，但同一個 offset 寫入咗唔同消息（**副本數據分叉**）。
+- **Leader Epoch 解法**：
+  - 每次切主遞增 `epoch`，喺本地記錄 `(epoch, startOffset)`。
+  - Follower 恢復唔再盲截本地 HW，而係向新 Leader 發 `OffsetsForLeaderEpoch` 查該 epoch 嘅真正結束 offset 再精準截斷，避免誤截同分叉。
+- **實戰坑（`NotEnoughReplicasAfterAppend`）**：
+  - 同 `NotEnoughReplicas` 唔同，`AfterAppend` 代表 Leader 已經把批次寫入本地 log 先發現 ISR 唔夠。Producer 若重試會造成**重複寫入**，必須配合 `enable.idempotence=true` + 消費端業務冪等。
+
+### 追問／陷阱
+
+「`RF=3` + `acks=all` + `min.insync.replicas=2` + `unclean=false` 就保證落磁碟、斷電唔丟？」→ **唔一定**。Kafka 預設寫入 OS Page Cache 就 ack，唔會每條 `fsync`；如果 ISR 副本集中喺同一機架／同機房同時斷電，Page Cache 一齊冇一樣會丟。正解係配置 `broker.rack` 做**跨機架／跨 AZ 副本分散**，而唔係強開每條 `flush.messages=1`（會打殘吞吐）。

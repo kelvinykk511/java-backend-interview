@@ -75,3 +75,29 @@ HTTP Keep-Alive 解決什麼問題？後端用 HttpClient／連線池時，常�
 - Keep-Alive ≠ 業務長輪詢，亦唔等於「一定比短連線正確」——池參數同洩漏先決勝負。
 - 服務端同客戶端 timeout 唔對齊，係偶發 reset 嘅高頻原因，唔好一開始就怪下游代碼。
 - 連線被對端關掉之後重試，只適用冪等請求；寫操作重試可能重複下單。
+
+---
+
+## 深入（2026-12-21）：Keep-Alive 連線池喺 K8s 擴容唔均與 DNS 黏性
+
+### 面試可以點追
+
+服務已經開咗 HTTP Keep-Alive 同連線池，但喺 K8s 擴容後新 Pod 幾乎收唔到流量、舊 Pod 繼續被打爆；或者下游切咗 DNS，客戶端仲一直打舊 IP。點解 `evictIdleConnections` 救唔到？應該點從客戶端、服務端同架構去修？
+
+### 答法
+
+- **點解擴容後流量唔均（L4 LB + 長連線黏性）**：
+  - K8s `ClusterIP Service`（iptables／IPVS）屬於 **L4 負載均衡**，只喺「新建 TCP 連線」時揀目標 Pod。
+  - 高併發下 Keep-Alive 連線一直忙、根本唔會空閒，所以 `evictIdleConnections` 觸發唔到；舊連線釘死喺舊 Pod，新擴出嚟嘅 Pod 收唔到流量。
+- **點解切 DNS 仲打舊 IP**：
+  - 連線池復用已建好嘅 socket，唔會重查 DNS；即使建新連線，亦要留意 JVM `networkaddress.cache.ttl` 緩存舊解析結果。
+- **點修（客戶端 + 服務端 + 架構）**：
+  - **客戶端設 `connectionTimeToLive`（Max Connection Lifetime / TTL）**：強制每條連線活滿幾分鐘（如 2–5 分鐘，加隨機 jitter 防同時重建風暴）喺歸還時優雅關閉重建，逼流量重新過 LB／查 DNS。
+  - **服務端主動輪換**：下游 Nginx／Tomcat 配 `keepalive_requests`（如每處理 N 次請求後回 `Connection: close`），唔好單靠客戶端記得配 TTL。
+  - **架構層用 L7 LB**：要真正「按請求負載均衡」，改用 Envoy／Ingress／客戶端負載均衡（Spring Cloud LoadBalancer）。
+- **HTTP/2 反而更放大呢個問題**：
+  - HTTP/2 多路複用令 1 條 TCP 連線就可以扛幾百 QPS，比 HTTP/1.1 更少開新連線；K8s 內用 HTTP/2／gRPC 經 L4 Service 幾乎必踩「擴容唔均」，必須配 L7 LB 或 `maxConnectionAge`。
+
+### 追問／陷阱
+
+「把 `connectionTimeToLive` 設成 10 秒係咪最均勻？」→ 過短會導致頻繁 TCP + TLS 重建，CPU 同 `TIME_WAIT` 暴漲。通常設 2–5 分鐘 + jitter；同時下游發布重啟時要配合 Graceful Shutdown 先回 `Connection: close`，避免直接殺進程引發大面積 `Connection reset`。
