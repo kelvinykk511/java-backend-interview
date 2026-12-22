@@ -68,3 +68,35 @@ K8s 探活用 Actuator 時，liveness 同 readiness 點分？下游 Redis／DB �
 - [Bean 生命週期](bean-lifecycle.md)
 - [優雅停機](graceful-shutdown.md)
 - [熔斷降級](../distributed/circuit-breaker-degradation.md)
+
+---
+
+## 深入（2026-12-22）：Startup Probe、Readiness 連鎖雪崩與優雅停機時序
+
+### 面試問題
+
+已經喺 K8s 把 `/actuator/health/liveness` 同 `/actuator/health/readiness` 拆開，點解仲會出現：(1) 服務啟動慢就無限重啟；(2) Redis 抖一下令全部 Pod 503；(3) 滾動發布開咗 `server.shutdown=graceful` 仍有少量 502／Connection Reset？
+
+### 答法
+
+**1. 啟動慢無限重啟 → 補 `startupProbe`**
+
+- Liveness 預設喺容器啟動後好快就開始探活，單靠調大 `initialDelaySeconds` 既難估準又會拖慢真正異常時嘅發現。
+- 加 **`startupProbe`**（可指去 `/actuator/health/liveness` 或專用啟動端點，配足夠 `failureThreshold × periodSeconds`）：喺 startup 未通過前，**Liveness 同 Readiness 都唔會啟動**；通過後即刻交棒俾正常探針。
+
+**2. Readiness 連鎖雪崩（比 Liveness 殺 Pod 更隱蔽）**
+
+- 如果所有 Pod 都把**共享外部依賴**（例如全體共用嘅 Redis 或下游風控 RPC）綁入 Readiness，一旦 Redis 抖動 3–5 秒，**所有 Pod 嘅 Readiness 同時變 `DOWN`** → K8s Service Endpoints 被清空 → 成個服務全部 503（連原本可以走本地快取／降級嘅接口都一齊死）；恢復時全部 Pod 同時重新就緒又會引爆流量洪峰。
+- **正確邊界**：Readiness 只應該反映「**呢個單一 Pod 自己**仲可唔可以安全收流量」（如 `readinessState`、本地初始化完成、本地磁碟／關鍵資源）；共享外部依賴若可降級，應由業務層**熔斷／降級／快取兜底**處理，唔好直接令全體 Pod 摘流量。
+
+**3. 滾動發布仍有 502／Connection Reset → 摘流量同 SIGTERM 並行競態**
+
+- K8s 終止 Pod 時，係**異步並行**發兩件事：(a) 發 `SIGTERM` 俾容器；(b) 通知 kube-proxy / Ingress Controller 從 Endpoints 移除該 Pod。
+- 如果 Spring Boot 收到 `SIGTERM` 立刻把 `ReadinessState` 切做 `REFUSING_TRAFFIC` 並停收新連線，但 kube-proxy／Ingress 仲有 1–3 秒未同步完規則，喺呢個窗口打入嚟嘅新請求就會中 502／Connection Reset。
+- **解法**：
+  1. 加 K8s **`preStop` hook**（例如 `sleep 5`–`10`），等 Endpoint 摘除傳播完先送 `SIGTERM` 俾 JVM，期間繼續正常處理已在路上的請求。
+  2. 校準總超時：`terminationGracePeriodSeconds` 必須大於 `preStop` + `spring.lifecycle.timeout-per-shutdown-phase`（例如 `5s + 30s < 45s`），否則未處理完 in-flight 請求就被 `SIGKILL` 強殺。
+
+### 追問／陷阱
+
+- **「用獨立 `management.server.port` 就冇坑？」** → 唔係。記得用 NetworkPolicy／內網隔離防止管理端口外洩；高並發或 Reactive 服務入面，自訂 `HealthIndicator` 唔好直接阻塞業務／Event Loop 線程，必要時用**背景定時探活 + 快取結果**，避免探針本身拖死服務。

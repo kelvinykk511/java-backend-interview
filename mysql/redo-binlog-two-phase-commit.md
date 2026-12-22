@@ -65,3 +65,40 @@ MySQL 已經有 binlog，點解 InnoDB 仲要 redo log？崩潰時點樣靠兩�
 ## 小練習
 
 見 `sessions/` 當日 drill。舊題：`sync_binlog=1000` 機器斷電後，Canal 下游同主庫可能點樣不一致？
+
+---
+
+## 深入（2026-12-22）：Binlog Group Commit 三階段、Redo 寫盤時機與大事務影響
+
+### 面試問題
+
+開咗「雙 1」之後，MySQL 嘅 Binlog Group Commit 具體點樣分階段把多筆並發事務合併落盤？點解一筆大事務（例如批量對帳一次改幾十萬行）加上 `binlog_order_commits=ON` 會連累同時間嘅細事務抖動？未提交事務嘅 redo log 會唔會已經落盤？
+
+### 答法
+
+**1. Binlog Group Commit 三階段（Flush → Sync → Commit）**
+
+每個階段維護獨立隊列，第一個進入階段嘅線程成為 **Leader**，代表整組（Group）做重操作，大幅減少鎖爭搶同 `fsync` 次數：
+
+1. **Flush 階段**：Leader 幫整組事務把各自嘅 binlog cache 順序寫入 OS Page Cache（`write`，未 `fsync`）；MySQL 5.6+ 仲會喺呢個階段順帶把整組嘅 redo prepare 一次過刷盤，唔使每筆事務單獨做一次 redo `fsync`。
+2. **Sync 階段**：Leader 執行**一次 `fsync`** 把整組 binlog 真正落盤（可配 `binlog_group_commit_sync_delay` / `sync_no_delay_count` 刻意等幾十微秒湊大一批，換取更高吞吐）。
+3. **Commit 階段**：Leader 依序幫整組事務喺 InnoDB 引擎層打 redo commit 標記、釋放行鎖。當 `binlog_order_commits=ON`（預設）時，引擎層提交順序嚴格對齊 binlog 寫入順序，方便熱備同從庫並行複製對齊。
+
+**2. 未提交事務嘅 redo log 都會落盤**
+
+唔好以為只有 `COMMIT` 先會寫 redo 落磁碟。因為 redo log buffer 係全局共享環形區，以下情況都會令**未提交事務**嘅 redo 提前落盤：
+
+- Redo Log Buffer 使用量超過一半（`innodb_log_buffer_size / 2`）。
+- 背景線程大約每秒刷一次。
+- **其他並發事務提交**：呢個事務觸發 redo `fsync` 時，會順帶把 buffer 入面已寫入嘅其他未提交事務一齊刷落磁碟。
+- 崩潰重啟時，冇 prepare/commit 標記或喺 binlog 搵唔到對應 XID 嘅變更，由 InnoDB 靠 **undo log 回滾**，唔會污染數據。
+
+**3. 大事務點解拖垮 2PC 同並發細事務**
+
+- **Binlog 臨時文件搬運**：每個連線嘅 `binlog_cache_size` 有限，大事務超出後溢寫到磁碟臨時文件；提交時 Flush 階段要把成個大臨時文件搬入 binlog，長時間霸住 Flush Leader，令後面嘅細事務全部排隊等入隊／刷盤。
+- **順序提交排隊**：開住 `binlog_order_commits=ON` 時，Commit 階段要等大事務收尾，細事務嘅行鎖釋放同 commit RT 一齊被拉長。
+- **Checkpoint 推進受阻**：大事務長時間持有舊 LSN，redo 環形空間被撐滿時會逼前台線程同步刷髒頁（sharp checkpoint 抖動）。
+
+### 追問／陷阱
+
+- **「調大 `binlog_group_commit_sync_delay` 可以無限提高 TPS？」** → 錯。佢係人為加延遲等更多事務湊批，會直接拉高單筆事務 P99 RT，低並發時反而更慢；而且 `binlog_row_image=FULL` 寫大欄位會令 binlog 暴漲。批量對帳／清算應**拆細批次提交**（例如每 500–1000 行一 commit）。
