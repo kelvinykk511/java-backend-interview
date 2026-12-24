@@ -104,3 +104,33 @@
 - 「開咗 Kafka 冪等 producer／EOS 就唔使 Outbox？」→ 否。EOS 管 broker 側重複同讀未提交；**管唔到**「DB 成功但應用根本冇再 send」。
 - 「只用 Canal 訂業務表、唔寫 outbox？」→ 可以當「隱式 outbox」，但要把「可發佈事件」同表變更語義對齊（唔好把中間狀態當最終事件），並處理 schema／多表拼裝。
 - Relay 同 key 亂序：Outbox 按 `id` 遞增發，通常近似提交序；跨分區仍無序，下游要版本號／狀態機（見 [消息順序](../kafka-mq/message-ordering.md)）。
+
+---
+
+## 深入（2026-12-24）：多實例 Relay 併發搶任務、Debezium 寫後即刪與表膨脹治理
+
+### 面試問題
+
+Outbox 表上了生產後流量變大：多個 Relay 實例同時輪詢會重複撈同一批行、表越積越大拖慢主庫，甚至有人想改用 CDC。實務上多實例併發搶任務、Debezium 怎麼避免表膨脹，以及大表清理該怎麼做？
+
+### 答法
+
+1. **多實例輪詢 Relay：怎麼防重複搶同一批行？**
+   - **推薦（MySQL 8.0+ / PostgreSQL）**：`SELECT ... FROM outbox WHERE status = 'NEW' ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`。
+     - 每個 Relay 實例拿到互不重疊的行，不會互相阻塞等鎖；配合短事務把撈到的行標記為 `SENDING`（帶 `locked_by` 與 `lock_until` 租約），提交鎖後再發 Kafka，發完再標 `SENT`。
+   - **租約超時回收（必配）**：若某實例標了 `SENDING` 就崩潰，需有掃描任務把 `status = 'SENDING' AND lock_until < NOW()` 救回 `NEW` 重試（因此下游仍必須冪等）。
+   - **千萬別只做無鎖分頁**（`LIMIT 100` 大家撈同一批）或長事務持鎖發 Kafka（網路一抖把 DB 連接池和行鎖全拖死）。
+
+2. **Debezium CDC + Outbox Event Router：寫完即刪（零堆積）**
+   - 走 binlog CDC 時，應用在同一本地事務裡**先 `INSERT` 再立刻 `DELETE` 同這條 outbox 記錄**。
+   - MySQL binlog 會完整記錄這條 `INSERT` 事件，Debezium 透過 Outbox Event Router SMT 擷取 `INSERT` 轉發到指定 Topic（自動忽略 `DELETE`）；而 **outbox 表本身永遠接近空表**，幾乎沒有索引膨脹與歸檔負擔。
+   - 適合交易所入帳／成交回報等高頻寫入且已有 CDC 基礎設施的場景。
+
+3. **輪詢模式的表膨脹治理（避免 `DELETE` 拖垮主庫）**
+   - **反模式**：凌晨跑一條 `DELETE FROM outbox WHERE status = 'SENT' AND created_at < ...` 一次刪幾百萬行 → 大事務、鎖競爭、undo 暴漲、主從複製延遲（Replication Lag）飆升，而且 InnoDB 空間不會立刻還給 OS。
+   - **正解**：按天／按小時做 **Range 分區表**，過期舊分區直接 `ALTER TABLE outbox DROP PARTITION p_20261217`（幾乎瞬間完成、無大事務與碎片）；若無法分區，則按主鍵小批次（如每次 1000 行 + 間隔 sleep）低峰刪除。
+
+### 常見追問／陷阱
+
+- **「用 `SKIP LOCKED` 多實例並發發送，會不會把同一個 `aggregate_id`（例如同一筆訂單的 CREATED → PAID）發亂序？」**
+  → **會！** 兩個 Relay 實例可能同時撈走同一訂單的兩條事件，後發先至。若單實體要求嚴格順序，要嘛改用 **CDC（單線程按 binlog 順序投遞＋同 `aggregate_id` 當 Kafka key）**，要嘛在輪詢時按 `hash(aggregate_id) % relayCount` 分片讓同一實體只歸固定實例處理，同時下游仍用版本號／狀態機兜底。
