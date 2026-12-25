@@ -96,3 +96,47 @@ RR 下用「先 `SELECT … FOR UPDATE` 再決定是否 `INSERT`」做冪等（�
 - 「唯一索引就一定冇 gap？」→ 只係**等值命中**時常退化；**唔命中**同範圍掃描仍然有 gap／next-key。
 - 「兩個 INSERT 主鍵都唔同，點會死鎖？」→ 同一 gap 上的 gap／Insert Intention 對撞就夠，見上文 Insert Intention。
 - 「改 RC 之後仲有死鎖就怪了？」→ 行鎖順序、唯一鍵衝突等待，RC 一樣可以死鎖；只係少咗 gap 呢一類。
+
+
+---
+
+## 深入（2026-12-25）：鎖相容矩陣、唯一鍵衝突 S 鎖死鎖（RC 也逃不掉）與 `ON DUPLICATE KEY` 陷阱
+
+### 面試問題
+
+1. 為什麼兩個事務可以同時對「同一段空隙」加 Gap Lock，卻在各自 `INSERT` 時死鎖？
+2. 已經把 MySQL 隔離級別降成 **RC（Read Committed）**，為什麼三個事務並發 `INSERT` **同一個唯一鍵** 還是會死鎖？
+3. 高並發下用 `INSERT ... ON DUPLICATE KEY UPDATE` 做冪等或計數更新，有什麼鎖陷阱？
+
+### 答法
+
+**1. Gap Lock 與 Insert Intention Lock 的鎖相容矩陣（核心口條）**
+
+- **Gap Lock 與 Gap Lock 是相容的（不互斥）**：Gap Lock 的目的只是「不讓別人往這個空隙裡插新行」，所以事務 A 和 B 可以**同時持有同一個 gap 的 Gap Lock**（例如兩者都執行 `DELETE` 或 `SELECT ... FOR UPDATE` 一條不存在的記錄）。
+- **Gap Lock 會阻塞 Insert Intention Lock（插入意向鎖）**：當 A 和 B 接著各自執行 `INSERT` 時，都要先申請該 gap 的 Insert Intention Lock；A 被 B 的 Gap Lock 擋住，B 被 A 的 Gap Lock 擋住 → **經典交叉死鎖**。
+- 反過來：**Insert Intention Lock 與 Insert Intention Lock 之間是相容的**（只要不是同一行主鍵衝突，多事務可以並發往同一個 gap 插入不同行）。
+
+**2. 三事務並發 `INSERT` 同一唯一鍵（RC 也逃不掉！）**
+
+場景：表有唯一鍵 `tx_hash`，T1、T2、T3 同時 `INSERT` 同一個 `tx_hash='0xabc'`：
+1. **T1** 先插入成功，持有該記錄的 **X 鎖（行鎖）**，尚未提交。
+2. **T2、T3** 接著插入同一 `tx_hash`，InnoDB 做唯一性檢查（duplicate-key check）時發現衝突，**不論 RR 還是 RC**，T2 和 T3 都會在該記錄上申請 **S 鎖（共享鎖）** 並進入等待隊列（等 T1 決定提交還是回滾）。
+3. **T1 發生異常並 ROLLBACK**，釋放 X 鎖。
+4. **T2 和 T3 同時獲得 S 鎖**（S 與 S 相容）！接著兩者都準備把這行插進去，都需要升級申請 **X 鎖（或 Insert Intention + X）**：T2 等 T3 釋放 S 鎖，T3 等 T2 釋放 S 鎖 → **立即觸發死鎖（Deadlock）**，InnoDB 回滾其中一個事務。
+
+> **關鍵結論**：改成 **RC** 只能去掉大多數範圍掃描／不存在記錄引起的 Gap Lock，但**唯一性衝突檢查（duplicate-key check）依然會加 S 鎖／Next-Key 檢查**，所以「並發插同一唯一鍵 + 持有者回滾」在 RC 下照樣死鎖。
+
+**3. `INSERT ... ON DUPLICATE KEY UPDATE`（IODKU）的坑**
+
+- 發生唯一鍵衝突轉 UPDATE 時，InnoDB 需要鎖定衝突行（在 RR 下若涉及多唯一索引，甚至會鎖住比預期更大的 Next-Key 範圍）；高並發搶同一熱點鍵時極易引發死鎖或鎖等待超時。
+- MySQL 8.0 之前（以及部分版本下的自增鎖模式），IODKU 撞鍵後自增 ID 仍會遞增產生空洞。
+
+**線上治理建議（CEX 充值／冪等表）**
+
+- **應用層先擋重複**：充值回調／冪等鍵先用 Redis `SETNX` 或按 `tx_hash` 路由到單一分區／單線程隊列，減少同一鍵同時打進 DB。
+- **縮短事務＋減少回滾**：`INSERT` 冪等記錄單獨盡快提交，不要在同一個大事務裡夾帶容易失敗回滾的外部 RPC。
+- **捕獲 Deadlock（1213）做有限次重試**：唯一鍵並發衝突下的死鎖在所難免，業務層把冪等寫入包一層短重試（或直接 `INSERT IGNORE` 配合影響行數判斷，避免多餘回滾）。
+
+### 追問／陷阱
+
+- 「如果 T1 不是 ROLLBACK，而是 **COMMIT** 呢？」→ T1 提交釋放 X 鎖後，T2、T3 拿到 S 鎖時確認該唯一鍵已真實存在，兩者都會直接報 **Duplicate entry（1062）** 失敗，而**不會死鎖**。所以這個死鎖的觸發條件必須是「T1 回滾（或鎖被刪除）」！
