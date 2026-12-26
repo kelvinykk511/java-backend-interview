@@ -42,3 +42,32 @@
 
 - [ConcurrentHashMap 容量與擴容](concurrenthashmap-sizing.md)
 - [HashMap 擴容/樹化](../java-core/hashmap-resize-treeify.md)
+
+
+---
+
+## 進階（2026-12-26）：`computeIfAbsent` 鎖競爭、弱一致性迭代與 `mappingCount()`
+
+### 面試問題
+
+`ConcurrentHashMap` 讀不需要加鎖，為什麼高併發下用 `computeIfAbsent` 做本地快取（例如交易對費率表）仍可能出現大量線程 `BLOCKED` 或跨 key 連坐卡頓？另外，遍歷它會拋 `ConcurrentModificationException` 嗎？
+
+### 答法
+
+1. **JDK 8 `computeIfAbsent` 的鎖競爭 Bug（JDK-8161372）**：
+   - 在 **JDK 8**，即使 key **已經存在**，`computeIfAbsent` 仍會先對桶頭節點加 `synchronized(f)`，進鎖後才發現已存在並返回 → 熱點 key 的「純讀」退化成串行搶鎖，線程大量 `BLOCKED`。
+   - **JDK 9+** 才在進入同步塊前補上無鎖 fast-path 檢查。若仍在 JDK 8，熱點路徑務必先 `V v = map.get(k); if (v != null) return v;` 再進 `computeIfAbsent`。
+2. **別在 `computeIfAbsent` 的 lambda 裡做慢 I/O（查 DB / RPC）**：
+   - lambda 整個執行期間都拿著**該桶頭的 `synchronized` 鎖**（且為空桶時會先放一個 `ReservationNode` 佔位鎖住整個桶）。
+   - 若冷門 key 的 RPC 卡了 2 秒，**落在同一個 hash 桶的所有其他 key** 的寫入／`computeIfAbsent`（JDK 8 下甚至包含已命中 key 的 `computeIfAbsent`）會全部被阻塞「連坐」。
+   - 解法：慢載入改用 **Caffeine**（或 `ConcurrentHashMap<K, CompletableFuture<V>>` 先放 future 佔位，把 I/O 移出桶鎖）。
+3. **弱一致性迭代（Weakly Consistent），不拋 CME**：
+   - `ConcurrentHashMap` 迭代器**不會**拋 `ConcurrentModificationException`。
+   - 它反映的是建立迭代器時或之後的某個狀態：遍歷期間其他線程新增／刪除的元素可能看得到也可能看不到；遇到擴容中的 `ForwardingNode` 會自動切到新表繼續掃。需要強一致快照不能靠 CHM 迭代。
+4. **`size()` vs `mappingCount()`**：
+   - 兩者底層都是加總 `baseCount + CounterCell[]`（都是併發下的估算值），但 `size()` 回傳 `int`，超過 `Integer.MAX_VALUE` 會截斷；官方建議大表一律用回傳 `long` 的 `mappingCount()`。
+
+### 常見追問／陷阱
+
+- 「那改用 `HashMap + ReentrantReadWriteLock` 讀取不就不互鎖了？」→ 讀寫鎖在寫多或寫鎖等待時會讓讀線程排隊（甚至寫飢餓），且任何寫都會鎖整張表；高併發點查仍是 CHM（配合 JDK 17/21 或先 `get` fast-path）表現更好，`ReadWriteLock` 只適合「極少寫、但必須強一致快照遍歷」的場景。
+- 若在 `computeIfAbsent` 的 lambda 內再寫同一個 map（尤其同桶），JDK 8 可能死循環／卡死，JDK 9+ 會直接丟 `IllegalStateException: Recursive update`。

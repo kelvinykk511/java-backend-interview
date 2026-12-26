@@ -72,3 +72,33 @@
 ### 追問／陷阱
 
 「加多幾條 Worker 就得？」→ 治標不治本，見上文。另一個常見疊加：喺 EventLoop 上對業務池 `submit().get()`——I/O 線程自己堵住等業務；若業務池拒絕策略係 `CallerRuns`，任務可能**走返 EventLoop 跑**，阻塞再放大。
+
+
+---
+
+## 進階（2026-12-26）：寫入背壓（高低水位線）與 Direct `ByteBuf` 洩漏排查
+
+### 面試問題
+
+CEX 用 Netty 做 WebSocket 行情推送，遇到弱網慢客戶端時，為什麼即使 EventLoop 完全沒阻塞，服務還是會 Direct Memory OOM？怎麼用高低水位線做背壓，以及 `ByteBuf` 洩漏與跨線程傳遞怎麼防？
+
+### 答法
+
+1. **慢客戶端為何打爆堆外記憶體（`ChannelOutboundBuffer` 積壓）**：
+   - 當對端接收慢、本機 TCP 發送緩衝區（`SO_SNDBUF`）寫滿時，Netty 不會阻塞，而是把每次 `writeAndFlush` 的 Direct `ByteBuf` 排進該 Channel 內部的無界佇列 `ChannelOutboundBuffer`。
+   - 行情劇烈波動時推送速率 ≫ 客戶端消費速率 → 堆外記憶體一路暴漲，最終拋 `OutOfMemoryError: Direct buffer memory`，而 EventLoop CPU 看起來還不高。
+2. **高低水位線背壓（`WriteBufferWaterMark`）**：
+   - 每個 Channel 預設低水位 **32KB**、高水位 **64KB**（可透過 `ChannelOption.WRITE_BUFFER_WATER_MARK` 調整）。
+   - 當 `ChannelOutboundBuffer` 待發總位元組超過高水位，`channel.isWritable()` 變為 `false`（觸發 `channelWritabilityChanged`）；直到刷出降回低水位以下才恢復 `true`。
+   - **CEX 行情實戰**：發送前先檢查 `if (!channel.isWritable())` —— 行情 tick 可**直接丟棄舊包／只保留最新快照合併發送**，切忌硬塞；若持續不可寫超過閾值，主動 `channel.close()` 踢掉慢客戶端保護全局記憶體。
+3. **Direct `ByteBuf` 引用計數（`ReferenceCounted`）與跨線程陷阱**：
+   - Netty 預設用 `PooledByteBufAllocator`（堆外池化記憶體），靠 `retain()` / `release()` 歸還記憶體池，而非 GC。
+   - **誰最後消費誰負責 `ReferenceCountUtil.release(msg)`**：`SimpleChannelInboundHandler` 在 `channelRead0` 返回後會**自動 `release`**，但 `ChannelInboundHandlerAdapter` 不會（若提前 `return` 沒傳給下一個 handler 又沒手動 `release` 就會洩漏）。
+   - **跨線程陷阱**：在 `SimpleChannelInboundHandler.channelRead0` 裡直接把 `buf` 丟進業務線程池，`channelRead0` 一結束就會自動把 `refCnt` 減成 0 → 業務線程一讀就報 `IllegalReferenceCountException: refCnt: 0`。必須在丟進線程池前先 `buf.retain()`（或先拷貝成 POJO/byte[]），並由業務線程在 `finally` 裡 `release()`。
+4. **洩漏排查手段**：
+   - 線上預設 `-Dio.netty.leakDetection.level=SIMPLE`（1% 抽樣，開銷極低）；測試／單機灰度開 `ADVANCED` 或 `PARANOID`（每次分配都記錄堆疊，**切忌全量開線上**）精準定位哪一行沒釋放。
+   - 配合監控 `PlatformDependent.usedDirectMemory()` 與 `PooledByteBufAllocator.DEFAULT.metric()`。
+
+### 常見追問／陷阱
+
+- 「`writeAndFlush` 沒加監聽器，寫失敗會進 `exceptionCaught` 嗎？」→ **不會**！異步寫失敗的異常會被 `ChannelFuture` 吞掉，必須顯式加 `ChannelFutureListener.FIRE_EXCEPTION_ON_FAILURE` 或自訂監聽器記錄／關閉連線。
