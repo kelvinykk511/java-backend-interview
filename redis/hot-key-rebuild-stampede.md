@@ -73,3 +73,36 @@ CEX 典型熱 key：標記價／指數價、盤口最優價、熱門幣對 ticke
 ### 追問／陷阱
 
 「有分布式鎖就係只查一次 DB？」→ 否。鎖 TTL 短過重建時間會再放一群人進去；重建中間進程掛了，別人會再查一次——緩存重建允許重複查庫，唔好同扣款冪等混談。另一陷阱：所有 Pod 只做 Redis 層 singleflight、進程內無互斥，20 個實例仍可能 20 次同時查庫，而且等鎖期間 Redis 本身仲係熱 key。
+
+
+---
+
+## 深入（2026-12-28）：線上熱 Key 定位與 Caffeine + Redis 多級緩存實戰
+
+### 面試問題
+
+Redis Cluster 某分片 CPU 突然飆到 95%，懷疑是熱點 Key。(1) 線上怎麼安全定位熱 Key？(2) 加了進程內 Caffeine 本地緩存後，怎麼處理**多 Pod 本地緩存一致性**（如費率／風控參數更新）？(3) Caffeine 的 `refreshAfterWrite` 和 `expireAfterWrite` 在防擊穿上有什麼差別？
+
+### 答法
+
+**1. 線上定位熱 Key（由輕到重，嚴禁生產開 `MONITOR`）**
+
+- **`redis-cli --hotkeys`**：底層基於 `OBJECT FREQ`，前提是 `maxmemory-policy` 為 LFU 類（`allkeys-lfu` / `volatile-lfu`），否則直接報錯；內部會 `SCAN` 全庫，大實例建議在從庫或低峰執行。
+- **Proxy／客戶端採樣（最推薦）**：在 Redis Proxy 或應用側（Lettuce/Jedis 攔截器，配合滑動窗口 Top-K／HeavyKeeper）統計高頻 key，發現即自動推給各 Pod 升入本地緩存（如京東 hotkey 思路）。
+- **旁路抓包**：`tcpdump` / eBPF 抓短時間流量離線分析，對 Redis 主進程零影響。
+- **反模式**：生產開 `MONITOR` 會把所有命令同步複製到輸出緩衝區，直接令吞吐腰斬甚至打爆記憶體。
+
+**2. 多級緩存（Caffeine + Redis）一致性**
+
+- **允許秒級舊值**（行情、幣對展示）：本地短 TTL（如 3～5s）+ 隨機抖動，簡單且抗故障。
+- **要求快生效**（費率、風控開關、下架幣種）：更新 DB → 更新／刪除 Redis → **發 Redis Pub/Sub（或 MQ 廣播）通知所有 Pod 失效本地 key**；**必須保留本地兜底 TTL**，防網路閃斷或重啟時漏收廣播。
+
+**3. Caffeine `refreshAfterWrite` vs `expireAfterWrite`**
+
+- **`expireAfterWrite`**：到期後舊值直接失效，併發請求若走 `get(key, loader)` 雖會單飛（singleflight），但所有線程都要**阻塞等待**這次載入完成，形成 P99 毛刺。
+- **`refreshAfterWrite`**（配 `LoadingCache` + 異步 `Executor`）：到期後由第一個請求在背景異步刷新，**其餘請求立刻拿到舊值返回**，無等待毛刺；實務上會同時配一個較長的 `expireAfterWrite` 兜底，避免冷 key 長期殘留過期數據。
+
+### 常見追問 / 陷阱
+
+- **Redis Pub/Sub 不是可靠消息**：沒有持久化與 ACK，Pod 重啟或斷線重連期間的失效通知會直接丟失，絕對不能「只靠 Pub/Sub、本地永不過期」。
+- **本地緩存把 JVM 打爆**：Caffeine 不設 `maximumSize`／`maximumWeight` 或緩存大對象（如整張深度簿），會讓 Old Gen 迅速膨脹觸發頻繁 Full GC。
