@@ -66,3 +66,32 @@ LIMIT 20;
   `WHERE user_id=? AND (trade_time < ? OR (trade_time=? AND id < ?)) ORDER BY trade_time DESC, id DESC`，索引 `(user_id, trade_time, id)`。MySQL 行構造器 `(trade_time, id) < (?, ?)` 同樣要核實有無用對應索引。
 - **翻頁期間有插入／刪除**：OFFSET 靠「跳過 N 行」，資料一變就重／漏；keyset 按鍵值定位，穩得多。
 - **精確 `COUNT(*)` 總頁**本身都可以好貴（就算有 `(user_id, symbol)` 都可能掃大量二級索引）。大表用估算、緩存計數或不顯示總頁；唔好每頁都打一次 COUNT。
+
+---
+
+## 進階（2026-12-29）：多欄位游標、行構造器與混合排序（DESC/ASC）索引坑
+
+### 面試問題
+
+交易所「資金流水查詢」介面按 `created_at DESC, id DESC` 游標分頁，建了聯合索引 `(user_id, created_at, id)`。上線後如果：(1) 改用行構造器 `(created_at, id) < (?, ?)` vs 手寫 `OR`；(2) 排序改成混合方向 `ORDER BY created_at DESC, id ASC`；(3) 多加一個過濾條件 `status = 'DONE'` 或 `status IN (...)`，各會對索引與執行計畫造成什麼影響？
+
+### 答法
+
+1. **行構造器（Row Constructor）vs 手寫 `OR`**
+   - MySQL 5.7+ 優化器已能把同方向的行構造器 `(created_at, id) < (?, ?)` 轉為單一 `range` 掃描，比手寫 `created_at < ? OR (created_at = ? AND id < ?)` 更乾淨、不易讓優化器放棄索引。
+   - **前提**：比較方向必須一致（全 `<` 或全 `>`），且對應索引欄位順序一致；上線前仍須 `EXPLAIN` 確認 `type=range` 且無 `Using filesort`。
+
+2. **混合排序 `ORDER BY created_at DESC, id ASC` 的坑**
+   - 預設聯合索引 `(user_id, created_at, id)` 每個欄位皆為升序（`ASC`）。查詢全降序（`DESC, DESC`）時，InnoDB 可走**反向索引掃描（Backward index scan）**避免排序。
+   - 一旦變成混合方向（`created_at DESC, id ASC`），正反掃描都對不上索引順序，必定觸發 **`Using filesort`**。
+   - **解法**：MySQL 8.0 支援真正的**降序索引（Descending Index）**，直接建 `(user_id, created_at DESC, id ASC)`；或業務上統一成同方向（`created_at DESC, id DESC`）最省維護成本。
+
+3. **加上 `status` 條件時的索引排列**
+   - **單一等值 `status = 'DONE'`**：等值放前、排序／游標放後 → `(user_id, status, created_at, id)`，直接定位且免 filesort。
+   - **範圍／枚舉 `status IN ('DONE', 'SETTLED')`**：`IN` 在優化器裡展開為多個等值區間，會打斷後續欄位的全局有序性，容易觸發 `Using filesort`。
+   - **解法**：枚舉值很少時，可在應用層拆成兩條 `status = ?` 查詢各自取前 N 筆做 **K-way merge**；或建 `(user_id, created_at, id, status)` 靠 **ICP（Index Condition Pushdown）** 在索引層過濾 `status`、減少回表（注意過濾率極低時仍會多掃索引）。
+
+### 常見追問／陷阱
+
+- **Backward Index Scan 比正向慢？** 是的。InnoDB B+Tree 頁內紀錄是單向鏈表，反向掃描定位上一筆開銷較高且對 Buffer Pool 預讀不友好。高併發熱查（永遠只看最新流水）在 MySQL 8.0 可直接建 `(user_id, created_at DESC, id DESC)` 走正向掃描。
+- **對外游標安全**：不要把明文 `created_at` 與 `id` 直接暴露給前端拼參數，應編碼（Base64）並加 HMAC 簽名防篡改。
