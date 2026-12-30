@@ -54,3 +54,29 @@
 - 「開咗 ZGC 就一定比 G1 快？」→ 否。ZGC 勝在**尾延遲穩定**，平均吞吐／CPU 未必更好。未用 GC 日誌／APM 證明 P99 係 GC 停頓打出嚟，唔好先切收集器。
 - 切走之後 CPU 升高幾個月都可能係讀屏障同並發回收的正常代價；若高峰 stall、堆長期貼近 `-Xmx`，先查：有冇開分代、堆係咪太小、分配速率同大對象（一次讀晒大檔、巨型數組），而唔係斷言「ZGC 壞咗」。
 - Stall 同 G1 的 evac failure／Full GC 都係「回收追唔上」，但機制唔同：G1 往往係一次較長 STW；ZGC stall 係分配路徑上等待並發回收。處理思路都係降分配、加大堆／讓回收跟上，而唔係再調一個 G1 式嘅停頓目標就了事。
+
+---
+
+## 深入（2026-12-30）：ZGC 實戰調優、Allocation Stall 與容器 RSS 誤區
+
+### 面試問題
+
+線上撮合／風控服務從 G1 切到 JDK 21+ 分代 ZGC 後，STW 停頓降到了 <1ms，但大促高峰期介面 P99 還是突然抖動，同時監控顯示進程 RSS 記憶體遠超 `-Xmx`。這兩個現象分別是什麼原因？上線 ZGC 要怎麼調優與監控？
+
+### 答法
+
+- **開了 ZGC 還是 P99 抖動 → `Allocation Stall`**：
+  - ZGC 並發回收速度追不上業務分配速率時，申請新物件的業務線程會被直接掛起等待騰出空間；雖然不是傳統長 STW，但對請求延遲的體感一樣是毛刺／卡頓。
+- **解決 Allocation Stall 的實戰調優**：
+  1. **務必啟用分代 ZGC**：JDK 21 需顯式加 `-XX:+ZGenerational`（JDK 23+ 預設分代，JDK 24 已移除非分代），大幅降低短命物件回收壓力。
+  2. **給堆留足 headroom**：ZGC 需要比實際活物件大 2~3 倍的堆空間，避免堆長期貼近 `-Xmx`。
+  3. **提前觸發與加快回收**：可調大 `-XX:ZAllocationSpikeTolerance`（預設 2，尖峰明顯可設 3~5，讓 GC 更早介入）與 `-XX:ConcGCThreads`（增加並發回收線程數）。
+  4. **排查突發大分配**：如大批量 JSON 序列化、一次查出巨型集合，從源頭降分配速率。
+- **為什麼 RSS 看起來遠超 `-Xmx`**：
+  1. **非分代 ZGC 的多映射（Multi-mapping）**：舊版非分代 ZGC 把同一份實體頁映射到 3 個虛擬地址空間，`top`/`ps` 的 RSS 統計會把同份記憶體重複算成約 3 倍（要看 `PSS` 或 `/proc/<pid>/smaps_rollup` 才準）；**分代 ZGC 改用新著色指針與讀寫屏障，不再依賴多映射**，無此虛高問題。
+  2. **堆外與未歸還記憶體**：除 `-Xmx` 外，還有 Metaspace、DirectByteBuf、線程棧、CodeCache 等堆外開銷；另外若 `-Xms == -Xmx`，ZGC 不會 uncommit 頁面給 OS，RSS 會長期貼近上限（動態縮容需靠 `-XX:+ZUncommit` 與 `-XX:ZUncommitDelay`）。
+
+### 常見追問／陷阱
+
+- **「為了省容器記憶體，把 `-Xms` 設小並開 `-XX:+ZUncommit`，大促前有坑嗎？」**
+  → 有。低峰歸還頁面給 OS 後，高峰瞬間擴堆會觸發 OS page fault 與分配抖動。延遲敏感服務（如撮合、行情）建議 `-Xms == -Xmx` 搭配 `-XX:+AlwaysPreTouch` 啟動預熱，或用 `-XX:SoftMaxHeapSize` 壓平常態水位同時保留突發彈性。
