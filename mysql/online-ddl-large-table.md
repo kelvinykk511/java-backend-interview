@@ -30,3 +30,32 @@
 ## 一句話總結
 
 能 INSTANT 就顯式指定；否則用 gh-ost 等工具控速。DDL 卡住先查長事務同 MDL 排隊鏈，唔好假設「加列＝冇鎖」。
+---
+
+## 深入：InnoDB `INPLACE` 三階段、`row_log` 爆掉與 `gh-ost` 無觸發器切表（2026-12-31）
+
+### 面試題
+
+執行大表 `INPLACE` Online DDL（例如加二級索引或重建表）時，InnoDB 內部是怎麼做到「邊改結構邊允許並發讀寫」的？為什麼高併發寫入下常報 `innodb_online_alter_log_max_size` 錯誤，以及 `gh-ost` 的原子切表是怎麼避開鎖表風險的？
+
+### 標準答案
+
+- **InnoDB `INPLACE` Online DDL 三階段**：
+  1. **Prepare（準備）**：短暫拿**排他 MDL**，建立臨時數據字典／新索引結構，隨後**降級為共享 MDL**（允許並發 DML）。
+  2. **Execute（執行，耗時最長）**：掃描主鍵聚簇索引，在外部排序緩衝（`innodb_sort_buffer_size` / `innodb_tmpdir`）建新索引或重建表；**期間所有並發 `INSERT/UPDATE/DELETE` 會記錄到記憶體／臨時檔的增量日誌 `row_log`**。
+  3. **Commit（提交）**：再次短暫升級回**排他 MDL**，把 `row_log` 最後一點增量重放到新表／新索引，替換數據字典元資料後釋放鎖。
+- **`ERROR 1799: innodb_online_alter_log_max_size` 為什麼會爆**：
+  - 預設上限只有 **128MB**。高寫入表（如每秒數千筆訂單／流水）在漫長的 Execute 階段產生的並發 DML 變更量若超過 128MB，`row_log` 寫不下，整個 DDL 直接中斷回滾、白跑數十分鐘。
+  - **解法**：執行前動態調大 `SET GLOBAL innodb_online_alter_log_max_size`（如 1GB~4GB），或避開寫入高峰，或改用 `gh-ost` 控速遷移；同時確認**磁碟剩餘空間 ≥ 表體積 + 臨時排序空間**（重建表需要額外一份完整表空間，剩餘空間不夠會直接把實例磁碟打滿）。
+- **合併 ALTER 語句的陷阱**：
+  - 把「可 `INSTANT` 的加欄位」和「需 `INPLACE` 的加二級索引」寫在**同一條 `ALTER TABLE`** 裡，整條語句會退化成 `INPLACE`（甚至重建表）。應**拆分執行**：先單獨 `ADD COLUMN ... ALGORITHM=INSTANT`（秒級），再單獨處理加索引或走 `gh-ost`。
+- **`gh-ost` 怎麼做無觸發器搬遷與原子切表（Cut-over）**：
+  - **不掛觸發器**：以偽裝從庫身份拉取主庫（或從庫）的 **ROW 格式 Binlog**（需 `binlog_format=ROW` 且 `binlog_row_image=FULL`），同時按主鍵 chunk 拷貝存量資料到影子表 `_t_gho`，並可透過 `--max-lag-millis`、`--max-load` 動態限速／隨時暫停。
+  - **兩階段安全切表**：透過兩條連線配合哨兵表 `_t_del`——連線 1 鎖原表與哨兵表阻止寫入，連線 2 排隊執行原子 `RENAME TABLE t TO _t_del, _t_gho TO t`；若超過 `--cut-over-lock-timeout-seconds`（如 3 秒）仍拿不到鎖就主動放棄重試，避免把業務寫入長時間堵死。
+
+### 常見追問／陷阱
+
+- **「加二級索引不算重建表，是不是幾乎不佔磁碟？」**
+  - 錯！建二級索引需要把大量索引鍵排序，會消耗 `innodb_tmpdir`（預設在 datadir 或 `/tmp`）的臨時排序檔 + 最終索引頁空間；大表建索引前一定要檢查 `tmpdir` 所在分區的剩餘容量。
+- **「用了 `gh-ost` 就完全不怕主從延遲和鎖表了？」**
+  - 錯！`gh-ost` 雖然能按延遲自動降速，但：(1) 它仍需要**額外 1 倍表空間**放影子表；(2) 若原表有外鍵或無主鍵／非空唯一鍵，`gh-ost` 無法直接套用；(3) 最後 `RENAME TABLE` 切表依然要拿一次短暫排他 MDL，前面若有長事務未提交一樣會堵住切表（只是 `gh-ost` 會超時退讓重試）。
