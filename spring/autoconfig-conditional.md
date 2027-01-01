@@ -52,3 +52,34 @@ Spring Boot「自動配置」是怎麼生效的？`@ConditionalOnClass` / `OnMis
 ## 小練習
 
 引了 `spring-boot-starter-data-redis`，卻沒有 `RedisTemplate` Bean。你會先查哪三件事？`--debug` 報告裡 matched / negative 分別代表什麼？
+
+
+---
+
+## 深入（2027-01-01）：`@ConditionalOnMissingBean` 順序坑、`proxyBeanMethods` 與自訂 Starter 實戰
+
+### 面試問題
+
+寫公司內部 `*-spring-boot-starter` 時，在自動配置類裡用 `@ConditionalOnMissingBean` 提供預設 Bean，為什麼有時業務方自訂的 Bean 會被搶先覆蓋或啟動報衝突？另外，Spring Boot 3 官方 `@AutoConfiguration` 為什麼預設 `proxyBeanMethods = false`，這會帶來什麼坑？
+
+### 答法
+
+- **`@ConditionalOnMissingBean` 只該用在自動配置類，不要用在業務 `@Configuration` 之間互相兜底**：
+  - Spring 啟動時會先解析 `@ComponentScan` 掃到的業務 `@Configuration`，最後才透過 `DeferredImportSelector` 載入 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 裡的自動配置類。
+  - 若在兩個普通業務配置類之間互相寫 `@ConditionalOnMissingBean`，評估順序取決於掃描順序，極易出現「先解析的誤判沒有 Bean 而搶先註冊」。
+- **切忌讓自動配置類被 `@ComponentScan` 掃到**：
+  - Starter 的 `*AutoConfiguration` 必須放在業務主包之外（或單獨包名），**只透過 `AutoConfiguration.imports` 註冊**。
+  - 一旦放進業務主包被 `@ComponentScan` 提前掃入，它就退化成普通 `@Configuration`，在業務自訂 Bean 註冊前就評估 `@ConditionalOnMissingBean`，直接搶佔預設 Bean。
+- **多個自動配置類之間的順序**：
+  - 使用 `@AutoConfiguration(before = ..., after = ...)`（Spring Boot 2.7+/3.x 取代舊的 `@AutoConfigureBefore/After`）。
+  - 注意：這組順序註解**只對自動配置類生效**，對普通 `@ComponentScan` 掃描進來的 `@Configuration` 無效。
+- **`@AutoConfiguration` 與 `proxyBeanMethods = false`（Lite Mode）**：
+  - 普通 `@Configuration` 預設 `proxyBeanMethods = true`，Spring 會為其生成 CGLIB 代理子類，攔截內部 `@Bean` 方法互調以保證回傳同一單例。
+  - `@AutoConfiguration` 預設 `proxyBeanMethods = false`，跳過 CGLIB 代理，加快啟動並減少 Metaspace 佔用。
+  - **代價**：在配置類內部直接 `this.otherBean()` 呼叫另一個 `@Bean` 方法**不會被攔截**，每次呼叫都會真的 `new` 出新物件；必須改用**方法參數注入**（如 `auditLogger(AuditFormatter formatter)`）。
+- **排錯方式**：啟動加 `--debug` 看 `ConditionEvaluationReport`（`Positive matches` / `Negative matches`），或開 Actuator `/actuator/conditions` 逐條核對。
+
+### 常見追問／陷阱
+
+- **可選依賴觸發 `NoClassDefFoundError`**：Spring 解析類級 `@ConditionalOnClass(Foo.class)` 時是讀位元組碼（ASM）不會立刻載入 `Foo`；但如果把可能缺席的 `Foo` 直接寫在該配置類 `@Bean` 方法的**回傳型別或參數簽名**裡，JVM 載入該配置類反射方法時仍會拋 `NoClassDefFoundError`。解法：把相關 `@Bean` 拆進獨立的靜態內部配置類（`@Configuration(proxyBeanMethods = false)`），或條件註解改用 `name = "com.xxx.Foo"`。
+- **Spring Boot 3 移除 `spring.factories` 自動配置**：Boot 2.7 廢棄、3.0 正式移除 `META-INF/spring.factories` 的 `EnableAutoConfiguration` 載入，升級後舊自訂 Starter 靜默失效，必須遷移到 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`。
