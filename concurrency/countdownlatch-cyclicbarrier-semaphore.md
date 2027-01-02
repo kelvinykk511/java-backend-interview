@@ -36,3 +36,26 @@
 
 - 用 `CountDownLatch`（或 `CompletableFuture.allOf`）：主線程等三件事做完。
 - `CyclicBarrier` 不合適：它是讓「工作線程彼此等」，主線程不是參與者；而且調下游的線程到齊後也沒有「一起往下做」的需要。
+
+---
+
+## 深入：實戰死鎖、Semaphore 許可膨脹與 AQS 底層（2027-01-02 warm-up）
+
+### 面試題
+線上對帳批處理把 8 個分片丟進 `Executors.newFixedThreadPool(4)` 並用 `new CyclicBarrier(8)` 同步，結果直接卡死；另外風控介面用 `Semaphore(10)` 限流，卻在異常高峰後發現並發衝破 10 把下游打掛。這兩個事故的根因是什麼？三者底層機制差在哪？
+
+### 標準答案
+- **底層機制差異**：
+  - `CountDownLatch`：**AQS 共享模式**（`state = count`），`countDown()` CAS 減 1 到 0 喚醒所有等待者，**不可重用**。
+  - `Semaphore`：**AQS 共享模式**（`state = permits`），支援公平／非公平（預設非公平），**不綁定線程所有權**。
+  - `CyclicBarrier`：**`ReentrantLock` + `Condition` + `Generation`**（非直接用 AQS），到齊後執行 `barrierAction` 並開新代重置；任一參與者中斷／超時會令當前代 `broken = true`，其餘等待者全拋 `BrokenBarrierException`。
+- **事故 1（CyclicBarrier 線程池飢餓死鎖）**：
+  - 4 條核心線程全卡在 `barrier.await()` 等第 5～8 個分片，但後 4 個分片在隊列裡等空閒線程，互相死等。
+  - 解法：參與者數 `<=` 核心線程數（或獨立池），且 `await(timeout, unit)` 必帶超時；動態參與者用 `Phaser`；單輪「主線程等 N 個任務」用 `CountDownLatch` 或 `CompletableFuture.allOf`。
+- **事故 2（Semaphore 許可憑空膨脹）**：
+  - `release()` **不檢查當前線程是否曾 `acquire()`**，只對 `state` 做 `+1`。若 `tryAcquire()` 失敗仍走進 `finally { sem.release(); }`，permits 會越放越多，直接失去限流效果。
+  - 解法：用 `boolean acquired = sem.tryAcquire(...)`，只有 `if (acquired)` 才在 `finally` 裡 `release()`（或在 `acquire()` 成功後才進入 `try { ... } finally { release(); }`）。
+
+### 常見追問／陷阱
+- **子任務拋異常或被線程池 `DiscardPolicy` 靜默丟棄時，`CountDownLatch` 會怎樣？**
+  - 沒執行到 `countDown()`，無參 `await()` 會永久掛死。永遠用 `await(timeout, unit)` 並檢查回傳值做降級，拒絕策略避免 `DiscardPolicy`；並行調下游優先用 `CompletableFuture.allOf` + `orTimeout`。
